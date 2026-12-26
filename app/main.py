@@ -1,316 +1,413 @@
-"""AirGuard API: accounts, preferences, sensor readings, exposure history and alerts."""
+"""AirGuard API routes."""
 
-from __future__ import annotations
-
-import base64
-import hashlib
-import hmac
-import json
-import os
 import secrets
-import sqlite3
-from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
-from typing import Annotated, Literal
+from contextlib import asynccontextmanager
+from datetime import date, datetime, time, timedelta, timezone
+from typing import Annotated
+from zoneinfo import ZoneInfo, available_timezones
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, EmailStr, Field
-from dotenv import load_dotenv
+from psycopg.errors import UniqueViolation
+
+from . import air
+from .config import CORS_ORIGINS, TOKEN_TTL_HOURS
+from .db import initialize, pool
+from .schemas import Login, ProfilePatch, ReadingIn, SettingsPatch, Signup
+from .security import CurrentUser, hash_password, make_token, verify_password
+
+MAX_GAP_MINUTES = 10  # longest gap between readings that still counts as exposure
+ALERT_REPEAT = timedelta(minutes=30)
+TIMEZONES = available_timezones()
 
 
-load_dotenv(Path(".env.local"), override=False)
-DATABASE = Path(os.getenv("AIRGUARD_DATABASE", "./airguard.db"))
-DATABASE_URL = os.getenv("DATABASE_URL")
-SECRET_KEY = os.getenv("AIRGUARD_SECRET_KEY", "local-development-only-change-me")
-TOKEN_TTL_HOURS = int(os.getenv("AIRGUARD_TOKEN_TTL_HOURS", "168"))
-ORIGINS = [item.strip() for item in os.getenv("AIRGUARD_CORS_ORIGINS", "http://localhost:5173,http://localhost:4173").split(",") if item.strip()]
-SENSITIVITY_LIMITS = {"conservative": 12.0, "standard": 35.4, "relaxed": 55.4}
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    pool.open()
+    initialize()
+    yield
+    pool.close()
 
 
-def now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+app = FastAPI(title="AirGuard API", version="2.0.0", lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_methods=["*"], allow_headers=["*"])
 
 
-class PostgresConnection:
-    """Small placeholder adapter so the API can use the same queries on SQLite and Postgres."""
-
-    def __init__(self, connection):
-        self.connection = connection
-
-    def execute(self, query: str, params=()):
-        return self.connection.execute(query.replace("?", "%s"), params)
+def timezone_param(
+    tz: Annotated[str, Query(description="IANA timezone, e.g. America/Los_Angeles")] = "UTC",
+) -> ZoneInfo:
+    if tz not in TIMEZONES:
+        raise HTTPException(422, "tz must be an IANA timezone such as America/Los_Angeles")
+    return ZoneInfo(tz)
 
 
-@contextmanager
-def connect():
-    if DATABASE_URL:
-        import psycopg
-        from psycopg.rows import dict_row
-
-        connection = psycopg.connect(DATABASE_URL, row_factory=dict_row)
-        try:
-            yield PostgresConnection(connection)
-            connection.commit()
-        except Exception:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
-        return
-
-    DATABASE.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(DATABASE, timeout=10)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    try:
-        yield connection
-        connection.commit()
-    except Exception:
-        connection.rollback()
-        raise
-    finally:
-        connection.close()
+Timezone = Annotated[ZoneInfo, Depends(timezone_param)]
 
 
-def initialize() -> None:
-    schema = """
-        CREATE TABLE IF NOT EXISTS users (
-          id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE,
-          password_hash TEXT NOT NULL, created_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS preferences (
-          user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-          age INTEGER NOT NULL DEFAULT 34 CHECK(age BETWEEN 1 AND 120),
-          outdoor_hours REAL NOT NULL DEFAULT 4 CHECK(outdoor_hours BETWEEN 0 AND 24),
-          sensitivity TEXT NOT NULL DEFAULT 'standard' CHECK(sensitivity IN ('conservative','standard','relaxed')),
-          haptic TEXT NOT NULL DEFAULT 'vibration' CHECK(haptic IN ('vibration','led','both')),
-          device_connected INTEGER NOT NULL DEFAULT 0,
-          updated_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS readings (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-          recorded_at TEXT NOT NULL, pm25 REAL NOT NULL CHECK(pm25 >= 0 AND pm25 <= 2000),
-          heart_rate INTEGER CHECK(heart_rate IS NULL OR (heart_rate BETWEEN 1 AND 300)),
-          cumulative_dose REAL CHECK(cumulative_dose IS NULL OR cumulative_dose >= 0),
-          source TEXT NOT NULL DEFAULT 'device'
-        );
-        CREATE INDEX IF NOT EXISTS idx_readings_user_time ON readings(user_id, recorded_at DESC);
-        CREATE TABLE IF NOT EXISTS alerts (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-          reading_id INTEGER REFERENCES readings(id) ON DELETE SET NULL,
-          created_at TEXT NOT NULL, pm25 REAL NOT NULL, level TEXT NOT NULL, reason TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_alerts_user_time ON alerts(user_id, created_at DESC);
-        """
-    with connect() as db:
-        if DATABASE_URL:
-            schema = schema.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY")
-            schema = schema.replace("device_connected INTEGER NOT NULL DEFAULT 0", "device_connected BOOLEAN NOT NULL DEFAULT FALSE")
-            schema = schema.replace("reading_id INTEGER REFERENCES", "reading_id BIGINT REFERENCES")
-            for statement in schema.split(";"):
-                if statement.strip():
-                    db.execute(statement)
-        else:
-            db.executescript(schema)
+# ── Helpers ────────────────────────────────────────────────────────────────
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
 
 
-initialize()
-app = FastAPI(title="AirGuard API", version="1.0.0", description="Personal air-quality exposure monitoring API")
-app.add_middleware(CORSMiddleware, allow_origins=ORIGINS, allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
-
-
-class Credentials(BaseModel):
-    email: EmailStr
-    password: str = Field(min_length=6, max_length=128)
-
-
-class Signup(Credentials):
-    name: str = Field(min_length=1, max_length=100)
-
-
-class ProfileUpdate(BaseModel):
-    age: int = Field(ge=1, le=120)
-    outdoorHours: float = Field(ge=0, le=24)
-
-
-class PreferencesUpdate(BaseModel):
-    sensitivity: Literal["conservative", "standard", "relaxed"]
-    haptic: Literal["vibration", "led", "both"]
-    deviceConnected: bool
-
-
-class ReadingInput(BaseModel):
-    pm25: float = Field(ge=0, le=2000)
-    heartRate: int | None = Field(default=None, ge=1, le=300)
-    cumulativeDose: float | None = Field(default=None, ge=0)
-    recordedAt: datetime | None = None
-    source: str = Field(default="device", min_length=1, max_length=40)
-
-
-def hash_password(password: str, salt: bytes | None = None) -> str:
-    salt = salt or secrets.token_bytes(16)
-    digest = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
-    return f"{base64.urlsafe_b64encode(salt).decode()}${base64.urlsafe_b64encode(digest).decode()}"
-
-
-def verify_password(password: str, stored: str) -> bool:
-    try:
-        salt_text, expected = stored.split("$", 1)
-        actual = hash_password(password, base64.urlsafe_b64decode(salt_text.encode())).split("$", 1)[1]
-        return hmac.compare_digest(actual, expected)
-    except (ValueError, TypeError):
-        return False
-
-
-def make_token(user_id: str) -> str:
-    payload = base64.urlsafe_b64encode(json.dumps({"sub": user_id, "exp": int((datetime.now(timezone.utc) + timedelta(hours=TOKEN_TTL_HOURS)).timestamp())}, separators=(",", ":")).encode()).rstrip(b"=").decode()
-    signature = hmac.new(SECRET_KEY.encode(), payload.encode(), hashlib.sha256).digest()
-    return f"{payload}.{base64.urlsafe_b64encode(signature).rstrip(b'=').decode()}"
-
-
-def current_user(authorization: Annotated[str | None, Header()] = None) -> dict:
-    scheme, _, token = (authorization or "").partition(" ")
-    if scheme.lower() != "bearer" or not token or "." not in token:
-        raise HTTPException(status_code=401, detail="A valid bearer token is required")
-    payload, signature = token.rsplit(".", 1)
-    expected = base64.urlsafe_b64encode(hmac.new(SECRET_KEY.encode(), payload.encode(), hashlib.sha256).digest()).rstrip(b"=").decode()
-    if not hmac.compare_digest(signature, expected):
-        raise HTTPException(status_code=401, detail="Invalid or expired token")
-    try:
-        decoded = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
-        if decoded["exp"] < datetime.now(timezone.utc).timestamp():
-            raise ValueError("expired")
-    except (ValueError, KeyError, TypeError, json.JSONDecodeError):
-        raise HTTPException(status_code=401, detail="Invalid or expired token") from None
-    with connect() as db:
-        user = db.execute("SELECT id,name,email,created_at FROM users WHERE id=?", (decoded["sub"],)).fetchone()
-    if not user:
-        raise HTTPException(status_code=401, detail="Account no longer exists")
-    return dict(user)
-
-
-User = Annotated[dict, Depends(current_user)]
+def day_start(day: date, tz: ZoneInfo) -> datetime:
+    # UTC, because comparing two datetimes that share a ZoneInfo ignores DST offsets.
+    return datetime.combine(day, time(), tz).astimezone(timezone.utc)
 
 
 def auth_response(user: dict) -> dict:
-    return {"accessToken": make_token(user["id"]), "tokenType": "bearer", "expiresIn": TOKEN_TTL_HOURS * 3600, "user": {"id": user["id"], "name": user["name"], "email": user["email"]}}
+    return {
+        "accessToken": make_token(user["id"]),
+        "tokenType": "bearer",
+        "expiresIn": TOKEN_TTL_HOURS * 3600,
+        "user": {"id": user["id"], "name": user["name"], "email": user["email"]},
+    }
 
 
-def pm_level(pm25: float) -> str:
-    if pm25 <= 12: return "good"
-    if pm25 <= 35.4: return "moderate"
-    if pm25 <= 55.4: return "sensitive"
-    if pm25 <= 150.4: return "unhealthy"
-    if pm25 <= 250.4: return "very-unhealthy"
-    return "hazardous"
+def profile_json(user: dict) -> dict:
+    return {
+        "age": user["age"],
+        "outdoorHours": user["outdoor_hours"],
+        "maxDailyDose": air.max_daily_dose(user["age"], user["outdoor_hours"]),
+    }
 
 
-@app.get("/health")
+def settings_json(user: dict) -> dict:
+    return {
+        "sensitivity": user["sensitivity"],
+        "threshold": air.SENSITIVITY_THRESHOLDS[user["sensitivity"]],
+        "haptic": user["haptic"],
+        "units": user["units"],
+        "btConnected": user["device_connected"],
+    }
+
+
+def reading_json(row: dict) -> dict:
+    return {
+        "id": row["id"],
+        "recordedAt": row["recorded_at"],
+        "pm25": row["pm25"],
+        "level": air.level_for(row["pm25"]),
+        "heartRate": row["heart_rate"],
+        "activity": air.activity_for(row["heart_rate"]),
+        "doseRate": row["dose_rate"],
+        "location": row["location"],
+    }
+
+
+def latest_reading(db, user_id: str) -> dict | None:
+    return db.execute(
+        "SELECT * FROM readings WHERE user_id = %s ORDER BY recorded_at DESC, id DESC LIMIT 1", (user_id,)
+    ).fetchone()
+
+
+def latest_battery(db, user_id: str) -> int | None:
+    row = db.execute(
+        "SELECT battery FROM readings WHERE user_id = %s AND battery IS NOT NULL"
+        " ORDER BY recorded_at DESC, id DESC LIMIT 1",
+        (user_id,),
+    ).fetchone()
+    return row["battery"] if row else None
+
+
+def exposure_since(db, user_id: str, start: datetime) -> dict:
+    """Dose (µg) and active hours since `start`: each reading covers the time since the previous one."""
+    return db.execute(
+        """
+        WITH ordered AS (
+          SELECT recorded_at, dose_rate, heart_rate,
+                 LAG(recorded_at) OVER (ORDER BY recorded_at, id) AS previous
+          FROM readings
+          WHERE user_id = %(user)s AND recorded_at >= %(start)s - make_interval(mins => %(gap)s)
+        ), spans AS (
+          SELECT dose_rate, heart_rate,
+                 LEAST(EXTRACT(EPOCH FROM recorded_at - GREATEST(previous, %(start)s)) / 60, %(gap)s)
+                   ::double precision AS minutes
+          FROM ordered WHERE recorded_at >= %(start)s AND previous IS NOT NULL
+        )
+        SELECT COALESCE(SUM(dose_rate * minutes), 0) AS dose,
+               COALESCE(SUM(minutes) FILTER (WHERE heart_rate > 70), 0) / 60 AS active_hours
+        FROM spans
+        """,
+        {"user": user_id, "start": start, "gap": MAX_GAP_MINUTES},
+    ).fetchone()
+
+
+def hourly_stats(db, user_id: str, start: datetime, end: datetime, tz: ZoneInfo) -> list[dict]:
+    """Per-hour totals; `hour` is the start of the hour in the caller's timezone."""
+    rows = db.execute(
+        """
+        SELECT date_trunc('hour', recorded_at, %s) AS hour, SUM(pm25) AS total, COUNT(*) AS n, MAX(pm25) AS peak
+        FROM readings WHERE user_id = %s AND recorded_at >= %s AND recorded_at < %s
+        GROUP BY 1 ORDER BY 1
+        """,
+        (tz.key, user_id, start, end),
+    ).fetchall()
+    return [{**row, "hour": row["hour"].astimezone(tz)} for row in rows]
+
+
+def average(rows: list[dict]) -> float | None:
+    count = sum(row["n"] for row in rows)
+    return round(sum(row["total"] for row in rows) / count, 1) if count else None
+
+
+def day_chart(rows: list[dict]) -> list[dict]:
+    """24 points, 00:00 to 23:00, in the frontend's { hour, pm25 } chart format."""
+    return [
+        {"hour": f"{hour:02d}:00", "pm25": average([row for row in rows if row["hour"].hour == hour])}
+        for hour in range(24)
+    ]
+
+
+def alert_count(db, user: dict) -> int:
+    return db.execute(
+        "SELECT COUNT(*) AS n FROM alerts WHERE user_id = %s AND pm25 > %s",
+        (user["id"], air.SENSITIVITY_THRESHOLDS[user["sensitivity"]]),
+    ).fetchone()["n"]
+
+
+def alert_json(row: dict, tz: ZoneInfo) -> dict:
+    local = row["created_at"].astimezone(tz)
+    days_ago = (datetime.now(tz).date() - local.date()).days
+    if days_ago == 0:
+        day = "Today"
+    elif days_ago == 1:
+        day = "Yesterday"
+    elif 1 < days_ago < 7:
+        day = f"{local:%A}"
+    else:
+        day = f"{local:%b} {local.day}, {local.year}"
+    return {
+        "id": row["id"],
+        "timestamp": f"{local.hour % 12 or 12}:{local:%M %p}",
+        "date": day,
+        "createdAt": row["created_at"],
+        "pm25": row["pm25"],
+        "level": row["level"],
+        "reason": row["reason"],
+    }
+
+
+def maybe_create_alert(db, user_id: str, sensitivity: str, reading: dict) -> dict | None:
+    """Alert above the user's threshold, unless a recent alert already covered this level or worse."""
+    pm25, recorded_at = reading["pm25"], reading["recorded_at"]
+    if pm25 <= air.SENSITIVITY_THRESHOLDS[sensitivity]:
+        return None
+    covered = db.execute(
+        "SELECT 1 FROM alerts WHERE user_id = %s AND created_at > %s AND created_at <= %s AND pm25 > %s LIMIT 1",
+        (user_id, recorded_at - ALERT_REPEAT, recorded_at, air.level_floor(pm25)),
+    ).fetchone()
+    if covered:
+        return None
+    level = air.level_for(pm25)
+    return db.execute(
+        "INSERT INTO alerts (user_id, reading_id, created_at, pm25, level, reason)"
+        " VALUES (%s, %s, %s, %s, %s, %s) RETURNING *",
+        (user_id, reading["id"], recorded_at, pm25, level, air.ALERT_REASONS[level].format(sensitivity=sensitivity)),
+    ).fetchone()
+
+
+# ── Service ────────────────────────────────────────────────────────────────
+@app.get("/health", tags=["service"])
 def health() -> dict:
-    return {"status": "ok", "service": "airguard-api", "time": now_iso()}
+    # Deliberately skips the database so Render's frequent checks don't keep Neon awake.
+    return {"status": "ok", "service": "airguard-api", "time": now_utc()}
 
 
-@app.post("/api/v1/auth/signup", status_code=status.HTTP_201_CREATED)
+# ── Auth ───────────────────────────────────────────────────────────────────
+@app.post("/api/v1/auth/signup", status_code=201, tags=["auth"])
 def signup(body: Signup) -> dict:
-    email = str(body.email).strip().lower()
-    user_id = secrets.token_urlsafe(18)
-    created = now_iso()
+    user = {"id": secrets.token_urlsafe(18), "name": body.name, "email": body.email.lower()}
+    password_hash = hash_password(body.password)
     try:
-        with connect() as db:
-            db.execute("INSERT INTO users(id,name,email,password_hash,created_at) VALUES(?,?,?,?,?)", (user_id, body.name.strip(), email, hash_password(body.password), created))
-            db.execute("INSERT INTO preferences(user_id,updated_at) VALUES(?,?)", (user_id, created))
-    except sqlite3.IntegrityError:
-        raise HTTPException(status_code=409, detail="An account with this email already exists") from None
-    return auth_response({"id": user_id, "name": body.name.strip(), "email": email})
+        with pool.connection() as db:
+            db.execute(
+                "INSERT INTO users (id, name, email, password_hash, created_at) VALUES (%s, %s, %s, %s, %s)",
+                (user["id"], user["name"], user["email"], password_hash, now_utc()),
+            )
+            db.execute("INSERT INTO preferences (user_id, updated_at) VALUES (%s, %s)", (user["id"], now_utc()))
+    except UniqueViolation:
+        raise HTTPException(409, "An account with this email already exists") from None
+    return auth_response(user)
 
 
-@app.post("/api/v1/auth/login")
-def login(body: Credentials) -> dict:
-    with connect() as db:
-        row = db.execute("SELECT id,name,email,password_hash FROM users WHERE email=?", (str(body.email).strip().lower(),)).fetchone()
-    if not row or not verify_password(body.password, row["password_hash"]):
-        raise HTTPException(status_code=401, detail="Email or password is incorrect")
-    return auth_response(dict(row))
+@app.post("/api/v1/auth/login", tags=["auth"])
+def login(body: Login) -> dict:
+    with pool.connection() as db:
+        user = db.execute("SELECT * FROM users WHERE email = %s", (body.email.lower(),)).fetchone()
+    if not user or not verify_password(body.password, user["password_hash"]):
+        raise HTTPException(401, "Email or password is incorrect")
+    return auth_response(user)
 
 
-@app.get("/api/v1/me")
-def get_me(user: User) -> dict:
-    with connect() as db:
-        prefs = db.execute("SELECT age,outdoor_hours,sensitivity,haptic,device_connected,updated_at FROM preferences WHERE user_id=?", (user["id"],)).fetchone()
-    return {"user": user, "profile": {"age": prefs["age"], "outdoorHours": prefs["outdoor_hours"]}, "preferences": {"sensitivity": prefs["sensitivity"], "haptic": prefs["haptic"], "deviceConnected": bool(prefs["device_connected"])}}
+# ── Account ────────────────────────────────────────────────────────────────
+@app.get("/api/v1/me", tags=["account"])
+def get_me(user: CurrentUser) -> dict:
+    with pool.connection() as db:
+        latest = latest_reading(db, user["id"])
+        battery = latest_battery(db, user["id"])
+    return {
+        "user": {"id": user["id"], "name": user["name"], "email": user["email"]},
+        "profile": profile_json(user),
+        "settings": settings_json(user),
+        "device": {
+            "name": "AirBand Pro",
+            "btConnected": user["device_connected"],
+            "battery": battery,
+            "lastSyncAt": latest["recorded_at"] if latest else None,
+        },
+    }
 
 
-@app.put("/api/v1/me/profile")
-def update_profile(body: ProfileUpdate, user: User) -> dict:
-    with connect() as db:
-        db.execute("UPDATE preferences SET age=?,outdoor_hours=?,updated_at=? WHERE user_id=?", (body.age, body.outdoorHours, now_iso(), user["id"]))
-    return {"age": body.age, "outdoorHours": body.outdoorHours}
+@app.patch("/api/v1/me/profile", tags=["account"])
+def update_profile(body: ProfilePatch, user: CurrentUser) -> dict:
+    changes = body.model_dump(exclude_unset=True)
+    with pool.connection() as db:
+        row = db.execute(
+            "UPDATE preferences SET age = COALESCE(%s, age), outdoor_hours = COALESCE(%s, outdoor_hours),"
+            " updated_at = %s WHERE user_id = %s RETURNING *",
+            (changes.get("age"), changes.get("outdoorHours"), now_utc(), user["id"]),
+        ).fetchone()
+    return profile_json(row)
 
 
-@app.put("/api/v1/me/preferences")
-def update_preferences(body: PreferencesUpdate, user: User) -> dict:
-    with connect() as db:
-        connected = body.deviceConnected if DATABASE_URL else int(body.deviceConnected)
-        db.execute("UPDATE preferences SET sensitivity=?,haptic=?,device_connected=?,updated_at=? WHERE user_id=?", (body.sensitivity, body.haptic, connected, now_iso(), user["id"]))
-    return {"sensitivity": body.sensitivity, "haptic": body.haptic, "deviceConnected": body.deviceConnected}
+@app.patch("/api/v1/me/settings", tags=["account"])
+def update_settings(body: SettingsPatch, user: CurrentUser) -> dict:
+    changes = body.model_dump(exclude_unset=True)
+    with pool.connection() as db:
+        row = db.execute(
+            "UPDATE preferences SET sensitivity = COALESCE(%s, sensitivity), haptic = COALESCE(%s, haptic),"
+            " units = COALESCE(%s, units), device_connected = COALESCE(%s, device_connected),"
+            " updated_at = %s WHERE user_id = %s RETURNING *",
+            (
+                changes.get("sensitivity"),
+                changes.get("haptic"),
+                changes.get("units"),
+                changes.get("btConnected"),
+                now_utc(),
+                user["id"],
+            ),
+        ).fetchone()
+        return {**settings_json(row), "alertCount": alert_count(db, {**user, **row})}
 
 
-@app.post("/api/v1/readings", status_code=status.HTTP_201_CREATED)
-def create_reading(body: ReadingInput, user: User) -> dict:
-    recorded = (body.recordedAt or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
-    with connect() as db:
-        insert = "INSERT INTO readings(user_id,recorded_at,pm25,heart_rate,cumulative_dose,source) VALUES(?,?,?,?,?,?)"
-        values = (user["id"], recorded, body.pm25, body.heartRate, body.cumulativeDose, body.source)
-        if DATABASE_URL:
-            reading_id = db.execute(insert + " RETURNING id", values).fetchone()["id"]
-        else:
-            reading_id = db.execute(insert, values).lastrowid
-        prefs = db.execute("SELECT sensitivity FROM preferences WHERE user_id=?", (user["id"],)).fetchone()
-        threshold = SENSITIVITY_LIMITS[prefs["sensitivity"]]
-        if body.pm25 > threshold:
-            db.execute("INSERT INTO alerts(user_id,reading_id,created_at,pm25,level,reason) VALUES(?,?,?,?,?,?)", (user["id"], reading_id, recorded, body.pm25, pm_level(body.pm25), f"PM2.5 exceeded your {prefs['sensitivity']} alert threshold ({threshold:g} µg/m³)"))
-    return {"id": reading_id, "recordedAt": recorded, "pm25": body.pm25, "heartRate": body.heartRate, "cumulativeDose": body.cumulativeDose, "level": pm_level(body.pm25)}
+# ── Readings ───────────────────────────────────────────────────────────────
+@app.post("/api/v1/readings", status_code=201, tags=["readings"])
+def create_reading(body: ReadingIn, user: CurrentUser, tz: Timezone) -> dict:
+    recorded_at = (body.recordedAt or now_utc()).astimezone(timezone.utc)
+    if recorded_at > now_utc() + timedelta(minutes=5):
+        raise HTTPException(422, "recordedAt is in the future")
+    with pool.connection() as db:
+        # Locking the row stops simultaneous readings from each raising the same alert.
+        prefs = db.execute(
+            "SELECT sensitivity, haptic FROM preferences WHERE user_id = %s FOR UPDATE", (user["id"],)
+        ).fetchone()
+        reading = db.execute(
+            "INSERT INTO readings (user_id, recorded_at, pm25, heart_rate, dose_rate, battery, location)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING *",
+            (
+                user["id"],
+                recorded_at,
+                body.pm25,
+                body.heartRate,
+                air.dose_rate(body.pm25, air.activity_for(body.heartRate)),
+                body.battery,
+                body.location,
+            ),
+        ).fetchone()
+        alert = maybe_create_alert(db, user["id"], prefs["sensitivity"], reading)
+    return {
+        "reading": reading_json(reading),
+        "alert": {**alert_json(alert, tz), "haptic": prefs["haptic"]} if alert else None,
+    }
 
 
-@app.get("/api/v1/readings/latest")
-def latest_reading(user: User) -> dict:
-    with connect() as db:
-        row = db.execute("SELECT id,recorded_at,pm25,heart_rate,cumulative_dose,source FROM readings WHERE user_id=? ORDER BY recorded_at DESC,id DESC LIMIT 1", (user["id"],)).fetchone()
-    if not row:
-        return {"reading": None}
-    return {"reading": {"id": row["id"], "recordedAt": row["recorded_at"], "pm25": row["pm25"], "heartRate": row["heart_rate"], "cumulativeDose": row["cumulative_dose"], "source": row["source"], "level": pm_level(row["pm25"])}}
+@app.get("/api/v1/dashboard", tags=["readings"])
+def dashboard(user: CurrentUser, tz: Timezone) -> dict:
+    today = datetime.now(tz).date()
+    start, end = day_start(today, tz), day_start(today + timedelta(days=1), tz)
+    with pool.connection() as db:
+        latest = latest_reading(db, user["id"])
+        exposure = exposure_since(db, user["id"], start)
+        hourly = hourly_stats(db, user["id"], start, end, tz)
+        alerts = alert_count(db, user)
+    limit = air.max_daily_dose(user["age"], user["outdoor_hours"])
+    dose = exposure["dose"]
+    return {
+        "userName": user["name"],
+        "btConnected": user["device_connected"],
+        "current": reading_json(latest) if latest else None,
+        "exposure": {
+            "cumDose": round(dose, 2),
+            "maxDailyDose": limit,
+            "remaining": round(max(0, limit - dose), 2),
+            "percent": round(min(dose / limit, 1) * 100) if limit else 0,
+            "activeHours": round(exposure["active_hours"], 1),
+        },
+        "hourly": day_chart(hourly),
+        "alertCount": alerts,
+    }
 
 
-@app.get("/api/v1/readings")
-def list_readings(user: User, start: datetime | None = None, end: datetime | None = None, limit: int = Query(default=500, ge=1, le=5000), offset: int = Query(default=0, ge=0)) -> dict:
-    clauses, values = ["user_id=?"], [user["id"]]
-    if start:
-        clauses.append("recorded_at>=?"); values.append(start.astimezone(timezone.utc).isoformat())
-    if end:
-        clauses.append("recorded_at<=?"); values.append(end.astimezone(timezone.utc).isoformat())
-    with connect() as db:
-        rows = db.execute(f"SELECT id,recorded_at,pm25,heart_rate,cumulative_dose,source FROM readings WHERE {' AND '.join(clauses)} ORDER BY recorded_at DESC LIMIT ? OFFSET ?", (*values, limit, offset)).fetchall()
-    return {"items": [{"id": r["id"], "recordedAt": r["recorded_at"], "pm25": r["pm25"], "heartRate": r["heart_rate"], "cumulativeDose": r["cumulative_dose"], "source": r["source"], "level": pm_level(r["pm25"])} for r in rows], "limit": limit, "offset": offset}
+# ── History ────────────────────────────────────────────────────────────────
+@app.get("/api/v1/history/24h", tags=["history"])
+def history_24h(user: CurrentUser, tz: Timezone) -> list[dict]:
+    now = datetime.now(tz)
+    current_hour = now.replace(minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+    start = current_hour - timedelta(hours=23)
+    with pool.connection() as db:
+        rows = hourly_stats(db, user["id"], start, current_hour + timedelta(hours=1), tz)
+    by_hour = {row["hour"].astimezone(timezone.utc): row for row in rows}
+    hours = [start + timedelta(hours=i) for i in range(24)]
+    return [
+        {
+            "hour": f"{hour.astimezone(tz):%H}:00",
+            "startsAt": hour,
+            "pm25": average([by_hour[hour]]) if hour in by_hour else None,
+        }
+        for hour in hours
+    ]
 
 
-@app.get("/api/v1/dashboard")
-def dashboard(user: User) -> dict:
-    since = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
-    with connect() as db:
-        latest = db.execute("SELECT recorded_at,pm25,heart_rate,cumulative_dose FROM readings WHERE user_id=? ORDER BY recorded_at DESC,id DESC LIMIT 1", (user["id"],)).fetchone()
-        stats = db.execute("SELECT AVG(pm25) avg_pm25,MAX(pm25) peak_pm25,COUNT(*) reading_count,MAX(cumulative_dose) dose FROM readings WHERE user_id=? AND recorded_at>=?", (user["id"], since)).fetchone()
-        prefs = db.execute("SELECT sensitivity,age,outdoor_hours FROM preferences WHERE user_id=?", (user["id"],)).fetchone()
-        alert_count = db.execute("SELECT COUNT(*) AS count FROM alerts WHERE user_id=? AND created_at>=?", (user["id"], since)).fetchone()["count"]
-    max_dose = 252 * (prefs["outdoor_hours"] / 24) * (0.8 if prefs["age"] < 18 or prefs["age"] >= 65 else 1)
-    return {"latest": None if not latest else {"recordedAt": latest["recorded_at"], "pm25": latest["pm25"], "heartRate": latest["heart_rate"], "cumulativeDose": latest["cumulative_dose"], "level": pm_level(latest["pm25"])}, "last24Hours": {"averagePm25": stats["avg_pm25"], "peakPm25": stats["peak_pm25"], "readingCount": stats["reading_count"], "cumulativeDose": stats["dose"]}, "alertsLast24Hours": alert_count, "sensitivity": prefs["sensitivity"], "maxDailyDose": round(max_dose, 2)}
+@app.get("/api/v1/history/7d", tags=["history"])
+def history_7d(user: CurrentUser, tz: Timezone) -> list[dict]:
+    today = datetime.now(tz).date()
+    days = [today - timedelta(days=i) for i in range(6, -1, -1)]
+    with pool.connection() as db:
+        rows = hourly_stats(db, user["id"], day_start(days[0], tz), day_start(today + timedelta(days=1), tz), tz)
+    result = []
+    for day in days:
+        day_rows = [row for row in rows if row["hour"].date() == day]
+        avg = average(day_rows)
+        result.append(
+            {
+                "day": f"{day:%a}",
+                "date": day,
+                "avg": avg,
+                "peak": max((row["peak"] for row in day_rows), default=None),
+                "level": air.level_for(avg) if avg is not None else None,
+                "hourly": day_chart(day_rows),
+            }
+        )
+    return result
 
 
-@app.get("/api/v1/alerts")
-def list_alerts(user: User, limit: int = Query(default=100, ge=1, le=500), offset: int = Query(default=0, ge=0)) -> dict:
-    with connect() as db:
-        rows = db.execute("SELECT id,created_at,pm25,level,reason FROM alerts WHERE user_id=? ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?", (user["id"], limit, offset)).fetchall()
-    return {"items": [{"id": r["id"], "createdAt": r["created_at"], "pm25": r["pm25"], "level": r["level"], "reason": r["reason"]} for r in rows], "limit": limit, "offset": offset}
+# ── Alerts ─────────────────────────────────────────────────────────────────
+@app.get("/api/v1/alerts", tags=["alerts"])
+def list_alerts(
+    user: CurrentUser,
+    tz: Timezone,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> dict:
+    with pool.connection() as db:
+        rows = db.execute(
+            "SELECT * FROM alerts WHERE user_id = %s ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s",
+            (user["id"], limit, offset),
+        ).fetchall()
+        count = alert_count(db, user)
+    return {
+        "items": [alert_json(row, tz) for row in rows],
+        "alertCount": count,
+        "sensitivity": user["sensitivity"],
+        "threshold": air.SENSITIVITY_THRESHOLDS[user["sensitivity"]],
+    }

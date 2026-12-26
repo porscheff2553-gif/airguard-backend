@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: airguard-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        sync: false # paste the pooled Neon connection string
+      - key: AIRGUARD_CORS_ORIGINS
+        sync: false # e.g. https://your-frontend.example.com
+      - key: AIRGUARD_SECRET_KEY
+        generateValue: true
+      - key: AIRGUARD_TOKEN_TTL_HOURS
+        value: "168"
